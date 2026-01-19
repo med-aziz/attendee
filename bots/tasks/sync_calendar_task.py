@@ -1,6 +1,7 @@
 import copy
 import logging
 import re
+import uuid
 from datetime import datetime, timedelta
 from datetime import timezone as python_timezone
 from typing import Dict, List, Optional
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 import dateutil.parser
 import requests
 from celery import shared_task
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -104,7 +106,7 @@ def sync_calendar(self, calendar_id):
     logger.info(f"Syncing calendar {calendar_id}")
     calendar = Calendar.objects.get(id=calendar_id)
     if calendar.platform == CalendarPlatform.GOOGLE:
-        sync_handler = GoogleCalendarSyncHandler(calendar_id)
+        sync_handler = GoogleCalendarWebhooksSyncHandler(calendar_id)
     elif calendar.platform == CalendarPlatform.MICROSOFT:
         sync_handler = MicrosoftCalendarSyncHandler(calendar_id)
     else:
@@ -302,10 +304,7 @@ class CalendarSyncHandler:
             self.calendar.save()
             raise
 
-
-class GoogleCalendarSyncHandler(CalendarSyncHandler):
-    """Handler for syncing calendar events with Google Calendar API."""
-
+class GoogleCalendarHandler:
     def _raise_if_error_is_authentication_error(self, e: requests.RequestException):
         error_code = e.response.json().get("error")
         if error_code == "invalid_grant" or error_code == "invalid_client":
@@ -325,6 +324,16 @@ class GoogleCalendarSyncHandler(CalendarSyncHandler):
 
         refresh_token = credentials.get("refresh_token")
         client_secret = credentials.get("client_secret")
+        access_token = credentials.get("access_token")
+        access_token_expires_at_str = credentials.get("access_token_expires_at")
+
+        if access_token and access_token_expires_at_str:
+            try:
+                access_token_expires_at = dateutil.parser.isoparse(access_token_expires_at_str)
+                if access_token_expires_at > timezone.now():
+                    return access_token
+            except (ValueError, TypeError) as e:
+                logger.warning(f"Failed to parse access_token_expires_at: {e}")
 
         if not refresh_token or not client_secret:
             raise CalendarAPIAuthenticationError("Missing refresh_token or client_secret")
@@ -344,6 +353,13 @@ class GoogleCalendarSyncHandler(CalendarSyncHandler):
 
             if "access_token" not in token_data:
                 raise CalendarAPIError(f"No access_token in response. Response body: {response.json()}")
+            
+            credentials["access_token"] = token_data["access_token"] 
+            expires_in_seconds = token_data.get("expires_in", 60) 
+            access_token_expires_at = timezone.now() + timedelta(seconds=expires_in_seconds)
+            credentials["access_token_expires_at"] = access_token_expires_at.isoformat()
+            
+            self.calendar.set_credentials(credentials)
 
             return token_data["access_token"]
 
@@ -367,44 +383,6 @@ class GoogleCalendarSyncHandler(CalendarSyncHandler):
             self._raise_if_error_is_authentication_error(e)
             logger.exception(f"Failed to make Google Calendar request. Response body: {e.response.json()}")
             raise e
-
-    def _list_events(self, access_token: str) -> List[dict]:
-        """List all events from Google Calendar within the time window."""
-        calendar_id = self.calendar.platform_uuid or "primary"
-
-        # Format times for Google Calendar API (RFC3339)
-        time_min = self.time_window_start.isoformat()
-        time_max = self.time_window_end.isoformat()
-
-        base_url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
-        base_params = {
-            "timeMin": time_min,
-            "timeMax": time_max,
-            "singleEvents": "true",  # Expand recurring events
-            "showDeleted": "true",
-            "maxResults": 2500,  # Google's max
-        }
-
-        all_events = []
-        next_page_token = None
-
-        while True:
-            params = dict(base_params)  # copy base params
-            if next_page_token:
-                params["pageToken"] = next_page_token
-
-            logger.info(f"Fetching Google Calendar events: {base_url} with params: {params}")
-            response_data = self._make_gcal_request(base_url, access_token, params)
-
-            events = response_data.get("items", [])
-            all_events.extend(events)
-
-            next_page_token = response_data.get("nextPageToken")
-            if not next_page_token:
-                break
-
-        logger.info(f"Fetched {len(all_events)} events from Google Calendar")
-        return all_events
 
     def _get_event_by_id(self, event_id: str, access_token: str) -> Optional[dict]:
         """Get a specific event by ID from Google Calendar."""
@@ -487,6 +465,315 @@ class GoogleCalendarSyncHandler(CalendarSyncHandler):
             "is_deleted": google_event.get("status") == "cancelled",
             "ical_uid": google_event.get("iCalUID"),
         }
+
+
+class GoogleCalendarPeriodicSyncHandler(CalendarSyncHandler, GoogleCalendarHandler):
+    """Handler for syncing calendar events with Google Calendar API."""
+
+    def _list_events(self, access_token: str) -> List[dict]:
+        """List all events from Google Calendar within the time window."""
+        calendar_id = self.calendar.platform_uuid or "primary"
+
+        # Format times for Google Calendar API (RFC3339)
+        time_min = self.time_window_start.isoformat()
+        time_max = self.time_window_end.isoformat()
+
+        base_url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
+        base_params = {
+            "timeMin": time_min,
+            "timeMax": time_max,
+            "singleEvents": "true",  # Expand recurring events
+            "showDeleted": "true",
+            "maxResults": 2500,  # Google's max
+        }
+
+        all_events = []
+        next_page_token = None
+
+        while True:
+            params = dict(base_params)  # copy base params
+            if next_page_token:
+                params["pageToken"] = next_page_token
+
+            logger.info(f"Fetching Google Calendar events: {base_url} with params: {params}")
+            response_data = self._make_gcal_request(base_url, access_token, params)
+
+            events = response_data.get("items", [])
+            all_events.extend(events)
+
+            next_page_token = response_data.get("nextPageToken")
+            if not next_page_token:
+                break
+
+        logger.info(f"Fetched {len(all_events)} events from Google Calendar")
+        return all_events
+
+
+
+class GoogleCalendarWebhooksSyncHandler(CalendarSyncHandler, GoogleCalendarHandler):
+    """Handler for syncing calendar events with Google Calendar API."""
+
+    def _list_events(self, access_token: str) -> List[dict]:
+        """List all events from Google Calendar within the time window."""
+        calendar_id = self.calendar.platform_uuid or "primary"
+
+        next_sync_token = self.calendar.gcal_next_sync_token
+
+        # Format times for Google Calendar API (RFC3339)
+        # time_min = self.time_window_start.isoformat()
+        # time_max = self.time_window_end.isoformat()
+
+        base_url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
+        base_params = {
+            "singleEvents": "true",  # Expand recurring events
+            "showDeleted": "true",
+            "maxResults": 2500,  # Google's max
+        }
+        if not next_sync_token:
+            # Use time window for initial sync
+            base_params["timeMin"] = self.time_window_start.isoformat()
+            base_params["timeMax"] = self.time_window_end.isoformat()
+        else:
+            # Use sync token for incremental sync
+            base_params["syncToken"] = next_sync_token
+
+        all_events = []
+        next_page_token = None
+        next_sync_token = None
+
+        while True:
+            params = dict(base_params)  # copy base params
+            if next_page_token:
+                params["pageToken"] = next_page_token
+
+            logger.info(f"Fetching Google Calendar events: {base_url} with params: {params}")
+            response_data = self._make_gcal_request(base_url, access_token, params)
+
+            events = response_data.get("items", [])
+            all_events.extend(events)
+
+            next_page_token = response_data.get("nextPageToken")
+            next_sync_token = response_data.get("nextSyncToken")
+            if not next_page_token:
+                break
+        
+        if next_sync_token:
+            self.calendar.gcal_next_sync_token = next_sync_token
+
+        logger.info(f"Fetched {len(all_events)} events from Google Calendar")
+        return all_events
+
+    def watch_calendar(self, access_token: str):
+        """
+        Set up a watch (push notification) for calendar events.
+        This will cause Google Calendar to send push notifications to our webhook endpoint
+        when events change.
+        """
+        calendar_id = self.calendar.platform_uuid or "primary"
+        watch_url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events/watch"
+
+        # Generate a unique channel ID (UUID)
+        channel_id = str(uuid.uuid4())
+
+        # Construct webhook URL
+        protocol = "https" 
+        site_domain = getattr(settings, "GCAL_WEBHOOKS_DOMAIN", "localhost:8000")
+        webhook_url = f"{protocol}://{site_domain}/external_webhooks/gcal/webhooks"
+
+        # Set expiration to 7 days from now (Google's maximum)
+        # Google expects expiration in milliseconds since epoch
+        expiration_ms = int((timezone.now() + timedelta(days=7)).timestamp() * 1000)
+
+        # Prepare watch request body
+        watch_request = {
+            "id": channel_id,
+            "type": "web_hook",
+            "address": webhook_url,
+            "token": self.calendar.object_id,  # Pass calendar object_id as token for identification
+            "expiration": expiration_ms,
+        }
+
+        try:
+            logger.info(f"Setting up watch for calendar {self.calendar.object_id} with channel_id {channel_id}")
+
+            headers = {
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            }
+
+            response = requests.post(watch_url, json=watch_request, headers=headers, timeout=30)
+            response.raise_for_status()
+
+            watch_response = response.json()
+
+            # Extract watch information from response
+            resource_id = watch_response.get("resourceId")
+            expiration_str = watch_response.get("expiration")
+
+            # Parse expiration timestamp (Google returns it as a string timestamp in milliseconds)
+            expiration_dt = None
+            if expiration_str:
+                try:
+                    expiration_ms = int(expiration_str)
+                    expiration_dt = datetime.fromtimestamp(expiration_ms / 1000, tz=python_timezone.utc)
+                except (ValueError, TypeError) as e:
+                    logger.warning(f"Failed to parse watch expiration {expiration_str}: {e}")
+
+            # Store watch information in calendar
+            with transaction.atomic():
+                self.calendar.gcal_watch_channel_id = channel_id
+                self.calendar.gcal_watch_resource_id = resource_id
+                self.calendar.gcal_watch_token = self.calendar.object_id
+                if expiration_dt:
+                    self.calendar.gcal_watch_expires_at = expiration_dt
+                self.calendar.save()
+
+            logger.info(
+                f"Successfully set up watch for calendar {self.calendar.object_id}: "
+                f"channel_id={channel_id}, resource_id={resource_id}, expires_at={expiration_dt}"
+            )
+
+        except requests.RequestException as e:
+            # Log error but don't fail the sync if watch setup fails
+            logger.warning(f"Failed to set up watch for calendar {self.calendar.object_id}: {e}")
+            if hasattr(e, "response") and e.response is not None:
+                try:
+                    error_details = e.response.json()
+                    logger.warning(f"Watch setup error details: {error_details}")
+                except Exception:
+                    logger.warning(f"Watch setup error response: {e.response.text}")
+        except Exception as e:
+            # Log any other errors but don't fail the sync
+            logger.exception(f"Unexpected error setting up watch for calendar {self.calendar.object_id}: {e}")
+
+    def sync_events(self, watch_calendar: bool = True) -> dict:
+        """
+        Main sync method that coordinates the entire sync process.
+
+        Returns:
+            dict: Summary of sync results
+        """
+        try:
+            # Step 0: Set time window (needed for local event queries)
+            now = timezone.now()
+            self.time_window_start = now - timedelta(days=1)
+            self.time_window_end = now + timedelta(days=28)
+            logger.info(f"Set time window for calendar {self.calendar.object_id}: {self.time_window_start.isoformat()} to {self.time_window_end.isoformat()}")
+
+            # Get access token
+            access_token = self._get_access_token()
+
+            # Set the sync start time
+            sync_started_at = timezone.now()
+
+            # Step 1: Pull from Remote Calendar
+
+            # Step 1a: List all events from Remote Calendar within time window
+            remote_events = self._list_events(access_token)
+            remote_event_ids = {event["id"] for event in remote_events}
+
+            # Start transaction
+            with transaction.atomic():
+                # Step 1b: Find local events not in the remote fetch and get them individually
+                local_events = self._get_local_events_in_window()
+                local_events_missing_from_remote = set(local_events.keys()) - remote_event_ids
+
+                checked_individually_count = 0
+                deleted_count = 0
+                for missing_event_id in local_events_missing_from_remote:
+                    try:
+                        individual_remote_event = self._get_event_by_id(missing_event_id, access_token)
+                        checked_individually_count += 1
+
+                        if individual_remote_event:
+                            remote_events.append(individual_remote_event)
+                        else:
+                            # Event was deleted from Remote Calendar, mark as deleted
+                            self._mark_calendar_event_as_deleted(local_events[missing_event_id])
+                            logger.info(f"Marked event {missing_event_id} as deleted")
+                            deleted_count += 1
+                    except Exception as e:
+                        logger.error(f"Failed to check individual event {missing_event_id}: {e}")
+
+                # Step 2: Diff against local DB - upsert all Remote events
+                created_count = 0
+                updated_count = 0
+
+                for remote_event in remote_events:
+                    remote_event_id = remote_event["id"]
+                    local_event, was_created, was_updated = self._upsert_calendar_event(remote_event)
+
+                    if was_created:
+                        created_count += 1
+                        logger.info(f"Created event {remote_event_id}")
+                    elif was_updated:
+                        updated_count += 1
+                        logger.info(f"Updated event {remote_event_id}")
+
+                # Update calendar sync success timestamp and window
+                self.calendar.last_attempted_sync_at = timezone.now()
+                self.calendar.last_successful_sync_at = self.calendar.last_attempted_sync_at
+                self.calendar.last_successful_sync_time_window_start = self.time_window_start
+                self.calendar.last_successful_sync_time_window_end = self.time_window_end
+                self.calendar.last_successful_sync_started_at = sync_started_at
+                self.calendar.state = CalendarStates.CONNECTED
+                self.calendar.connection_failure_data = None
+                self.calendar.save()
+
+                sync_results = {
+                    "success": True,
+                    "created_count": created_count,
+                    "updated_count": updated_count,
+                    "deleted_count": deleted_count,
+                    "checked_individually_count": checked_individually_count,
+                    "total_remote_events": len(remote_events),
+                    "total_local_events": len(local_events),
+                    "time_window_start": self.time_window_start.isoformat(),
+                    "time_window_end": self.time_window_end.isoformat(),
+                }
+
+                logger.info(f"Calendar sync completed successfully: {sync_results}")
+
+                if watch_calendar:
+                    # Watch calendar for push notifications
+                    self.watch_calendar(access_token)
+
+                trigger_webhook(
+                    webhook_trigger_type=WebhookTriggerTypes.CALENDAR_EVENTS_UPDATE,
+                    calendar=self.calendar,
+                    payload=calendar_webhook_payload(self.calendar),
+                )
+
+                return sync_results
+
+        except CalendarAPIAuthenticationError as e:
+            # Update calendar state to indicate failure
+            with transaction.atomic():
+                remove_bots_from_calendar(calendar=self.calendar, project=self.calendar.project)
+                self.calendar.state = CalendarStates.DISCONNECTED
+                self.calendar.connection_failure_data = {
+                    "error": str(e),
+                    "timestamp": timezone.now().isoformat(),
+                }
+                self.calendar.save()
+
+            logger.exception(f"Calendar sync failed with CalendarAPIAuthenticationError for {self.calendar.object_id}: {e}")
+
+            # Create webhook event
+            trigger_webhook(
+                webhook_trigger_type=WebhookTriggerTypes.CALENDAR_STATE_CHANGE,
+                calendar=self.calendar,
+                payload=calendar_webhook_payload(self.calendar),
+            )
+
+        except Exception as e:
+            logger.exception(f"Calendar sync failed with {type(e).__name__} for {self.calendar.object_id}: {e}")
+            self.calendar.last_attempted_sync_at = timezone.now()
+            self.calendar.save()
+            raise
+
+    def sync_without_rewatch(self) -> dict:
+        return self.sync_events(watch_calendar=False)
 
 
 class MicrosoftCalendarSyncHandler(CalendarSyncHandler):

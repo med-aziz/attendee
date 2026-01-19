@@ -13,4 +13,9 @@ urlpatterns = [
         external_webhooks_views.ExternalWebhookZoomOAuthAppView.as_view(),
         name="external-webhook-zoom-oauth-app",
     ),
+    path(
+        "gcal/webhooks",
+        external_webhooks_views.ExternalWebhookGoogleCalendarView.as_view(),
+        name="external-webhook-google-calendar",
+    ),
 ]

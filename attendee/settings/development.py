@@ -4,7 +4,8 @@ from .base import *
 
 DEBUG = True
 SITE_DOMAIN = "localhost:8000"
-ALLOWED_HOSTS = ["tendee-stripe-hooks.ngrok.io", "localhost"]
+GCAL_WEBHOOKS_DOMAIN = os.getenv("GCAL_WEBHOOKS_DOMAIN", "localhost:8000")
+ALLOWED_HOSTS = ["tendee-stripe-hooks.ngrok.io", "localhost", "excurvate-barbara-pseudohexagonally.ngrok-free.dev"]
 
 DATABASES = {
     "default": {

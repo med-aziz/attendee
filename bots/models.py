@@ -316,6 +316,12 @@ class Calendar(models.Model):
     client_id = models.CharField(max_length=255)
     platform_uuid = models.CharField(max_length=1024, null=True, blank=True)
 
+    gcal_next_sync_token = models.TextField(null=True, blank=True)
+    gcal_watch_token = models.CharField(max_length=255, null=True, blank=True)
+    gcal_watch_channel_id = models.CharField(max_length=255, null=True, blank=True)
+    gcal_watch_resource_id = models.CharField(max_length=255, null=True, blank=True)
+    gcal_watch_expires_at = models.DateTimeField(null=True, blank=True)
+
     last_attempted_sync_at = models.DateTimeField(null=True, blank=True)
     last_successful_sync_at = models.DateTimeField(null=True, blank=True)
     last_successful_sync_time_window_start = models.DateTimeField(null=True, blank=True)

@@ -10,9 +10,11 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
-from .models import ZoomOAuthApp, ZoomOAuthConnection
+from .models import Calendar, CalendarPlatform, ZoomOAuthApp, ZoomOAuthConnection
 from .stripe_utils import process_checkout_session_completed, process_customer_updated, process_payment_intent_succeeded
+from .tasks.sync_calendar_task import enqueue_sync_calendar_task
 from .zoom_oauth_connections_utils import _upsert_zoom_meeting_to_zoom_oauth_connection_mapping, _verify_zoom_webhook_signature, compute_zoom_webhook_validation_response
+from .tasks.sync_calendar_task import GoogleCalendarWebhooksSyncHandler
 
 logger = logging.getLogger(__name__)
 
@@ -174,3 +176,44 @@ class ExternalWebhookStripeView(View):
         logger.info(f"Received Stripe webhook event for customer updated: {customer}")
 
         process_customer_updated(customer, customer_previous_attributes)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ExternalWebhookGoogleCalendarView(View):
+    def post(self, request):
+        """
+        Handle POST requests for Google Calendar push notifications.
+        Google Calendar sends push notifications with specific headers:
+        - X-Goog-Channel-ID: The channel ID used when setting up the watch
+        - X-Goog-Resource-ID: The resource ID
+        - X-Goog-Resource-URI: The resource URI (contains calendar ID)
+        - X-Goog-Resource-State: The state (sync, exists, not_exists)
+        - X-Goog-Channel-Token: Optional token passed when setting up watch
+        """
+        # Log X-Google headers
+        google_headers = {key: value for key, value in request.META.items() if key.startswith("HTTP_X_GOOG")}
+        logger.info(f"Received Google Calendar webhook with X-Google headers: {google_headers}")
+        # Fetch Calendar By Object Id = Google Webhook Channel Token
+        channel_token = request.META.get("HTTP_X_GOOG_CHANNEL_TOKEN")
+        
+        if not channel_token:
+            logger.warning("No channel token found in Google Calendar webhook")
+            return HttpResponse(status=200)
+        
+        try:
+            calendar = Calendar.objects.get(object_id=channel_token, platform=CalendarPlatform.GOOGLE)
+        except Calendar.DoesNotExist:
+            logger.warning(f"No Google Calendar found with object_id: {channel_token}")
+            return HttpResponse(status=200)
+        
+        # Sync Events No Rewatch
+        try:
+            
+            sync_handler = GoogleCalendarWebhooksSyncHandler(calendar.id)
+            sync_handler.sync_without_rewatch()
+            logger.info(f"Successfully synced calendar {calendar.object_id} from webhook")
+        except Exception as e:
+            logger.exception(f"Failed to sync calendar {calendar.object_id} from webhook: {e}")
+
+
+        return HttpResponse(status=200)
